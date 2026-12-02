@@ -96,6 +96,13 @@ final class SessionStore: NSObject, ObservableObject, WCSessionDelegate, UNUserN
     /// Whether the phone is in reach now, and how many of this watch's events still wait for it.
     @Published private(set) var reachable = true
     @Published private(set) var queued = 0
+    /// Events wait on the watch for a phone out of reach: "Saved on the watch, syncs later". Shown
+    /// only once an event has waited a few seconds: every logged set is queued for a moment, and the
+    /// watch often reads the phone as out of reach until it lands, so the sign flashed after each set.
+    @Published private(set) var offline = false
+    /// When the oldest event still on its way was queued; nil with nothing waiting.
+    private var waitingSince: Date?
+    private static let offlineGrace: TimeInterval = 5
     /// Whether a snapshot from the phone ever arrived on this watch. The phone sends only while
     /// openGym runs there, so until then the start screen says to open it once.
     @Published private(set) var heardFromPhone = UserDefaults.standard.bool(forKey: SessionStore.heardKey)
@@ -240,9 +247,6 @@ final class SessionStore: NSObject, ObservableObject, WCSessionDelegate, UNUserN
         if let ms = workout?.start, ms > 0 { return Date(timeIntervalSince1970: ms / 1000) }
         return workout == nil ? nil : workoutSeenAt
     }
-
-    /// Events wait on the watch for a phone out of reach: "Saved on the watch, syncs later".
-    var offline: Bool { queued > 0 && !reachable }
 
     func isSkipped(_ exId: String, _ si: Int) -> Bool { SessionCore.isSkipped(state, exId, si) }
 
@@ -973,6 +977,19 @@ final class SessionStore: NSObject, ObservableObject, WCSessionDelegate, UNUserN
         DispatchQueue.main.async {
             if self.reachable != r { self.reachable = r }
             if self.queued != q { self.queued = q }
+            if q == 0 { self.waitingSince = nil } else if self.waitingSince == nil { self.waitingSince = Date() }
+            self.refreshOffline()
+        }
+    }
+
+    /// The sign on only after the grace: a transfer that lands within it never shows it.
+    private func refreshOffline() {
+        let stuck = queued > 0 && !reachable
+        let waited = waitingSince.map { Date().timeIntervalSince($0) } ?? 0
+        let o = stuck && waited >= SessionStore.offlineGrace
+        if offline != o { offline = o }
+        if stuck && !o {
+            DispatchQueue.main.asyncAfter(deadline: .now() + SessionStore.offlineGrace - waited + 0.1) { self.updateLink() }
         }
     }
 
@@ -1089,7 +1106,7 @@ final class SessionStore: NSObject, ObservableObject, WCSessionDelegate, UNUserN
             self.loadTargets()
             if screen == "rest" { self.startRest(until: Date().addingTimeInterval(83), notify: false) }
             if screen == "hold" { self.startHold() }
-            if screen == "offline" { self.reachable = false; self.queued = 3 }
+            if screen == "offline" { self.reachable = false; self.queued = 3; self.offline = true }
             if screen == "summary" || screen == "summary-end" || screen == "ended" {
                 self.summary = WorkoutSummary(name: "Push day", unit: "kg", duration: 52 * 60 + 13, sets: 17, volume: 4320,
                                               prs: ["Bench Press", "Plank"], hrAvg: 118, hrMax: 156, calories: 312,
